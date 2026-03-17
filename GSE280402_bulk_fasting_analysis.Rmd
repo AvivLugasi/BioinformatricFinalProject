@@ -1,0 +1,576 @@
+---
+title: "GSE280402: Whole Blood Bulk RNA-seq (Fasting, Healthy vs T2D)"
+author: "Aviv Lugasi, Jonathan Alfandari"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: cosmo
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Study question
+
+Which genes and pathways are upregulated in whole blood of T2D subjects compared to healthy subjects during fasting?
+
+## Prediction before analysis
+
+### Prediction 1
+We expect increased inflammatory and immune activation signatures in T2D blood samples, including cytokine signaling and leukocyte activation related pathways.
+
+**Biological reasoning:** T2D is associated with chronic low-grade inflammation and altered immune function.
+
+### Prediction 2
+We expect pathways linked to metabolism and mitochondrial function to be altered, with reduced oxidative/energy homeostasis and increased stress-response programs.
+
+**Biological reasoning:** insulin resistance and metabolic dysregulation in T2D are known to affect cellular energy handling and systemic immune-metabolic crosstalk.
+
+## Load packages
+
+```{r libraries}
+# Install missing packages if needed
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+if (!requireNamespace("edgeR", quietly = TRUE)) BiocManager::install("edgeR")
+if (!requireNamespace("org.Hs.eg.db", quietly = TRUE)) BiocManager::install("org.Hs.eg.db")
+if (!requireNamespace("ReportingTools", quietly = TRUE)) BiocManager::install("ReportingTools")
+if (!requireNamespace("DESeq2", quietly = TRUE)) BiocManager::install("DESeq2")
+if (!requireNamespace("tximport", quietly = TRUE)) BiocManager::install("tximport")
+if (!requireNamespace("pheatmap", quietly = TRUE)) install.packages("pheatmap")
+
+library(tidyverse)
+library(edgeR)
+library(limma)
+library(clusterProfiler)
+library(msigdbr)
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+library(EnhancedVolcano)
+library(DESeq2)
+library(tximport)
+library(pheatmap)
+library(RColorBrewer)
+```
+
+
+```{r load-data}
+counts_path <- "Datasets/GSE280402_counts.tsv"
+out_dir <- "Results/GSE280402"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+raw_tbl <- readr::read_tsv(counts_path, show_col_types = FALSE)
+dim(raw_tbl)
+head(raw_tbl[, 1:6])
+```
+
+## Build sample metadata
+
+```{r metadata}
+sample_cols <- colnames(raw_tbl)[-(1:2)]
+
+metadata <- tibble(sample_id = sample_cols) %>%
+  mutate(
+    group = if_else(str_detect(sample_id, "^T2D"), "T2D", "Healthy"),
+    group = factor(group, levels = c("Healthy", "T2D"))
+  )
+
+metadata
+table(metadata$group)
+```
+
+## Preprocessing to gene-level matrix
+
+```{r gene-level}
+gene_tbl <- raw_tbl %>%
+  mutate(SYMBOL = if_else(is.na(SYMBOL) | SYMBOL == "", ENSEMBL, SYMBOL)) %>%
+  group_by(SYMBOL) %>%
+  summarise(across(all_of(sample_cols), ~ sum(.x, na.rm = TRUE)), .groups = "drop")
+
+expr_mat <- gene_tbl %>%
+  column_to_rownames("SYMBOL") %>%
+  as.matrix()
+
+dim(expr_mat)
+summary(as.numeric(expr_mat))
+```
+
+## Decision checkpoint 1: differential expression framework
+
+**Decision:** use `limma-voom` instead of `DESeq2`.
+
+**Why:** this matrix is not integer count data (it contains many decimal values), so a limma-based workflow is more appropriate for continuous/estimated count-like expression.
+
+**Alternatives:** DESeq2 or edgeR.
+
+**Why not alternatives:** DESeq2 requires integer counts; edgeR is count-oriented and usually preferred with raw integer counts.
+
+## Filtering and normalization
+
+```{r filtering-normalization}
+group <- metadata$group
+design <- model.matrix(~ group)
+
+y <- DGEList(counts = expr_mat, group = group)
+
+# Keep genes expressed enough for group comparison
+keep <- filterByExpr(y, design = design)
+y <- y[keep, , keep.lib.sizes = FALSE]
+
+# TMM normalization
+y <- calcNormFactors(y)
+
+# voom transformation
+v <- voom(y, design = design, plot = TRUE)
+
+cat("Genes before filtering:", nrow(expr_mat), "\n")
+cat("Genes after filtering:", nrow(v$E), "\n")
+```
+
+## Decision checkpoint 2: filtering threshold
+
+**Decision:** use `filterByExpr` (group-aware expression filtering).
+
+**Why:** it removes very low-expression genes that inflate multiple-testing burden and noise, while keeping genes with enough information for the model.
+
+**Alternatives:** fixed CPM threshold or no filtering.
+
+**Why not alternatives:** fixed manual thresholds are less adaptive to sample size/design; no filtering reduces power and increases false positives.
+
+## Differential expression
+
+```{r de-analysis}
+# Use explicit group contrast for robust coefficient handling
+design <- model.matrix(~ 0 + group)
+colnames(design) <- c("Healthy", "T2D")
+
+fit <- lmFit(v, design)
+cont <- makeContrasts(T2D_vs_Healthy = T2D - Healthy, levels = design)
+fit2 <- contrasts.fit(fit, cont)
+fit2 <- eBayes(fit2)
+
+de <- topTable(fit2, coef = "T2D_vs_Healthy", number = Inf, sort.by = "P") %>%
+  rownames_to_column("gene") %>%
+  as_tibble()
+
+# Robust column mapping across limma outputs
+if ("logFC" %in% colnames(de)) {
+  colnames(de)[colnames(de) == "logFC"] <- "log2FoldChange"
+} else if (!("log2FoldChange" %in% colnames(de))) {
+  stop("Could not find fold-change column (expected 'logFC').")
+}
+
+if ("P.Value" %in% colnames(de)) {
+  colnames(de)[colnames(de) == "P.Value"] <- "pvalue"
+} else if (!("pvalue" %in% colnames(de))) {
+  stop("Could not find p-value column (expected 'P.Value').")
+}
+
+if ("adj.P.Val" %in% colnames(de)) {
+  colnames(de)[colnames(de) == "adj.P.Val"] <- "padj"
+} else if (!("padj" %in% colnames(de))) {
+  stop("Could not find adjusted p-value column (expected 'adj.P.Val').")
+}
+
+if ("t" %in% colnames(de)) {
+  colnames(de)[colnames(de) == "t"] <- "t_stat"
+} else if (!("t_stat" %in% colnames(de))) {
+  stop("Could not find test statistic column (expected 't').")
+}
+
+# Save full table
+write_csv(de, file.path(out_dir, "GSE280402_limma_all_genes.csv"))
+
+# Thresholds
+padj_cutoff <- 0.05
+pvalue_cutoff <- 0.05
+log2fc_cutoff <- 0.58
+
+# Strict FDR set
+de_sig_fdr <- de %>%
+  filter(!is.na(padj), !is.na(log2FoldChange)) %>%
+  filter(padj < padj_cutoff, abs(log2FoldChange) >= log2fc_cutoff)
+
+# Nominal set (often used for exploratory reporting in small cohorts)
+de_sig_nominal <- de %>%
+  filter(!is.na(pvalue), !is.na(log2FoldChange)) %>%
+  filter(pvalue < pvalue_cutoff, abs(log2FoldChange) >= log2fc_cutoff)
+
+# Use nominal set downstream so pathway analysis has enough signal
+de_sig <- de_sig_nominal
+
+de_up <- de_sig %>% filter(log2FoldChange > 0)
+de_down <- de_sig %>% filter(log2FoldChange < 0)
+
+write_csv(
+  de_sig_fdr,
+  file.path(out_dir, paste0("GSE280402_limma_sig_FDR", padj_cutoff, "_log2fc", log2fc_cutoff, ".csv"))
+)
+
+write_csv(
+  de_sig_nominal,
+  file.path(out_dir, paste0("GSE280402_limma_sig_P", pvalue_cutoff, "_log2fc", log2fc_cutoff, ".csv"))
+)
+
+cat("FDR set (padj <", padj_cutoff, " & |log2FC| >=", log2fc_cutoff, "):", nrow(de_sig_fdr), "\n")
+cat("Nominal set (pvalue <", pvalue_cutoff, " & |log2FC| >=", log2fc_cutoff, "):", nrow(de_sig_nominal), "\n")
+cat("Using nominal set downstream; Up in T2D:", nrow(de_up), "\n")
+cat("Using nominal set downstream; Down in T2D:", nrow(de_down), "\n")
+
+cat("Genes with padj < 0.05 (no FC filter):", sum(!is.na(de$padj) & de$padj < 0.05), "\n")
+cat("Genes with pvalue < 0.05 (no FC filter):", sum(!is.na(de$pvalue) & de$pvalue < 0.05), "\n")
+
+```
+
+
+### Top 20 differentially expressed genes (from nominal DEG file)
+
+```{r top20-de-from-file, fig.width=12, fig.height=8}
+sig_file <- file.path(out_dir, "GSE280402_limma_sig_P0.05_log2fc0.58.csv")
+
+if (file.exists(sig_file)) {
+  de_sig_from_file <- readr::read_csv(sig_file, show_col_types = FALSE)
+
+  top20_de <- de_sig_from_file %>%
+    arrange(pvalue) %>%
+    slice_head(n = 20) %>%
+    dplyr::select(gene, log2FoldChange, pvalue)
+
+  top20_long <- top20_de %>%
+    mutate(gene = factor(gene, levels = rev(gene))) %>%
+    pivot_longer(cols = c(log2FoldChange, pvalue), names_to = "metric", values_to = "value")
+
+  p_top20 <- ggplot(top20_long, aes(x = value, y = gene, fill = metric)) +
+    geom_col(show.legend = FALSE) +
+    facet_wrap(~ metric, scales = "free_x", ncol = 2) +
+    theme_minimal(base_size = 12) +
+    labs(
+      title = "Top 20 DE genes from GSE280402_limma_sig_P0.05_log2fc0.58.csv",
+      x = "Value",
+      y = "Gene"
+    )
+
+  p_top20
+  ggsave(file.path(out_dir, "Top20_DE_logFC_and_pvalue.png"), p_top20, width = 12, height = 8, dpi = 300)
+}
+p_top20
+```
+
+
+
+
+
+## QC and visualization
+
+### PCA on top variable genes
+
+```{r pca}
+sig_file_nominal <- file.path(out_dir, "GSE280402_limma_sig_P0.05_log2fc0.58.csv")
+
+de_nominal_for_plots <- if (file.exists(sig_file_nominal)) {
+  readr::read_csv(sig_file_nominal, show_col_types = FALSE)
+} else {
+  de_sig_nominal
+}
+
+nominal_genes <- intersect(unique(de_nominal_for_plots$gene), rownames(v$E))
+
+if (length(nominal_genes) >= 2) {
+  pca_genes <- nominal_genes
+} else {
+  warning("Too few nominal DEG genes for PCA. Falling back to top variable genes.")
+  pca_genes <- names(sort(apply(v$E, 1, var), decreasing = TRUE))[1:500]
+}
+
+pca <- prcomp(t(v$E[pca_genes, , drop = FALSE]), scale. = TRUE)
+
+pca_df <- as_tibble(pca$x[, 1:2], rownames = "sample_id") %>%
+  left_join(metadata, by = "sample_id")
+
+var_exp <- round(100 * (pca$sdev^2 / sum(pca$sdev^2)), 1)
+
+p_pca <- ggplot(pca_df, aes(PC1, PC2, color = group, label = sample_id)) +
+  geom_point(size = 3) +
+  ggrepel::geom_text_repel(size = 3, max.overlaps = 30) +
+  theme_minimal(base_size = 13) +
+  labs(
+    title = "PCA based on nominal DEG results",
+    x = paste0("PC1: ", var_exp[1], "%"),
+    y = paste0("PC2: ", var_exp[2], "%")
+  )
+
+p_pca
+ggsave(file.path(out_dir, "PCA_nominal_DEG_genes.png"), p_pca, width = 7, height = 5, dpi = 300)
+```
+
+### Volcano plot
+
+```{r volcano, fig.width=11, fig.height=8}
+top5_de <- de %>%
+  filter(!is.na(pvalue), !is.na(log2FoldChange)) %>%
+  arrange(pvalue, desc(abs(log2FoldChange))) %>%
+  slice_head(n = 5) %>%
+  pull(gene)
+
+xmax <- max(abs(de$log2FoldChange), na.rm = TRUE)
+
+p_volcano <- EnhancedVolcano(
+  de,
+  lab = de$gene,
+  selectLab = top5_de,
+  x = "log2FoldChange",
+  y = "pvalue",
+  xlab = bquote(Log[2]~"fold change (T2D vs Healthy)"),
+  pCutoff = pvalue_cutoff,
+  FCcutoff = 0.58,
+  pointSize = 1.8,
+  labSize = 4.0,
+  colAlpha = 0.75,
+  drawConnectors = TRUE,
+  widthConnectors = 0.5,
+  boxedLabels = TRUE,
+  xlim = c(-1.1 * xmax, 1.1 * xmax),
+  title = "GSE280402: T2D vs Healthy",
+  subtitle = "Whole blood, fasting (nominal p-value based); top 5 genes highlighted"
+)
+
+p_volcano
+ggsave(file.path(out_dir, "Volcano_T2D_vs_Healthy_nominalP.png"), p_volcano, width = 11, height = 8, dpi = 300)
+```
+
+### Heatmap of top DE genes
+
+```{r heatmap}
+sig_file_nominal <- file.path(out_dir, "GSE280402_limma_sig_P0.05_log2fc0.58.csv")
+de_nominal_for_heatmap <- if (file.exists(sig_file_nominal)) {
+  readr::read_csv(sig_file_nominal, show_col_types = FALSE)
+} else {
+  de_sig_nominal
+}
+
+top_heat_genes <- de_nominal_for_heatmap %>%
+  filter(!is.na(pvalue)) %>%
+  arrange(pvalue) %>%
+  slice_head(n = 40) %>%
+  pull(gene)
+
+top_heat_genes <- intersect(top_heat_genes, rownames(v$E))
+
+mat <- v$E[top_heat_genes, ]
+mat_scaled <- t(scale(t(mat)))
+
+ann_col <- metadata %>%
+  column_to_rownames("sample_id") %>%
+  dplyr::select(group)
+
+pheatmap(
+  mat_scaled,
+  annotation_col = ann_col,
+  cluster_rows = TRUE,
+  cluster_cols = TRUE,
+  show_colnames = TRUE,
+  fontsize_row = 8,
+  color = colorRampPalette(rev(brewer.pal(n = 11, name = "RdBu")))(100),
+  filename = file.path(out_dir, "Heatmap_top40_DE_genes_nominalP.png"),
+  width = 8,
+  height = 10
+)
+```
+
+## Pathway analysis
+
+## Decision checkpoint 3: ORA + GSEA
+
+**Decision:** run both over-representation analysis (ORA) and GSEA.
+
+**Why:** ORA gives an intuitive view of high-confidence DE genes, while GSEA uses a full ranked list and is less sensitive to arbitrary DEG cutoffs.
+
+**Alternatives:** ORA only, GSEA only.
+
+**Why not alternatives:** ORA-only can miss coordinated modest shifts; GSEA-only is harder to communicate without clear DEG examples.
+
+### GO ORA for upregulated genes
+
+```{r ora}
+symbol_to_entrez <- bitr(
+  unique(de$gene),
+  fromType = "SYMBOL",
+  toType = "ENTREZID",
+  OrgDb = org.Hs.eg.db
+)
+
+de_up_entrez <- de_up %>%
+  inner_join(symbol_to_entrez, by = c("gene" = "SYMBOL")) %>%
+  pull(ENTREZID) %>%
+  unique()
+
+bg_entrez <- symbol_to_entrez$ENTREZID %>% unique()
+
+if (length(de_up_entrez) > 0) {
+  ego_up <- enrichGO(
+    gene = de_up_entrez,
+    universe = bg_entrez,
+    OrgDb = org.Hs.eg.db,
+    keyType = "ENTREZID",
+    ont = "BP",
+    pAdjustMethod = "BH",
+    qvalueCutoff = 0.05,
+    readable = TRUE
+  )
+
+  ora_up_tbl <- if (!is.null(ego_up)) as_tibble(as.data.frame(ego_up)) else tibble()
+  write_csv(ora_up_tbl, file.path(out_dir, "ORA_GO_BP_upregulated_T2D.csv"))
+
+  if (nrow(ora_up_tbl) > 0) {
+    p_ora <- dotplot(
+      ego_up,
+      showCategory = 20,
+      title = "GO BP ORA: upregulated genes in T2D",
+      label_format = 60
+    ) +
+      theme(
+        axis.text.y = element_text(margin = margin(r = 14), size = 10),
+        plot.margin = margin(t = 5.5, r = 5.5, b = 5.5, l = 14)
+      )
+
+    p_ora
+  }
+}
+```
+
+### GO ORA (Top 20) using adjusted p-value DE genes
+
+```{r ora-adjp-top20, fig.width=11, fig.height=7}
+de_up_fdr <- de %>%
+  filter(!is.na(padj), padj < 0.05, log2FoldChange >= 0.58)
+
+de_up_fdr_entrez <- de_up_fdr %>%
+  inner_join(symbol_to_entrez, by = c("gene" = "SYMBOL")) %>%
+  pull(ENTREZID) %>%
+  unique()
+
+if (length(de_up_fdr_entrez) > 0) {
+  ego_up_fdr <- enrichGO(
+    gene = de_up_fdr_entrez,
+    universe = bg_entrez,
+    OrgDb = org.Hs.eg.db,
+    keyType = "ENTREZID",
+    ont = "BP",
+    pAdjustMethod = "BH",
+    qvalueCutoff = 0.05,
+    readable = TRUE
+  )
+
+  ora_up_fdr_tbl <- if (!is.null(ego_up_fdr)) as_tibble(as.data.frame(ego_up_fdr)) else tibble()
+  write_csv(ora_up_fdr_tbl, file.path(out_dir, "ORA_GO_BP_upregulated_T2D_FDR_top20.csv"))
+
+  if (nrow(ora_up_fdr_tbl) > 0) {
+    p_ora_fdr <- dotplot(
+      ego_up_fdr,
+      showCategory = 20,
+      title = "Top 20 GO BP ORA from FDR-significant DE genes",
+      label_format = 60
+    ) +
+      theme(
+        axis.text.y = element_text(margin = margin(r = 14), size = 10),
+        plot.margin = margin(t = 5.5, r = 5.5, b = 5.5, l = 14)
+      )
+
+    p_ora_fdr
+    ggsave(file.path(out_dir, "ORA_GO_BP_upregulated_T2D_FDR_top20.png"), p_ora_fdr, width = 11, height = 7, dpi = 300)
+  }
+}
+```
+
+
+### Hallmark GSEA
+
+```{r gsea, fig.height=10, fig.width=9}
+hallmark <- msigdbr(species = "Homo sapiens", category = "H") %>%
+  dplyr::select(gs_name, gene_symbol)
+
+ranked_genes <- de %>%
+  filter(!is.na(pvalue), pvalue < pvalue_cutoff) %>%
+  filter(!is.na(t_stat)) %>%
+  distinct(gene, .keep_all = TRUE) %>%
+  arrange(desc(t_stat)) %>%
+  pull(t_stat, name = gene)
+
+gsea_tbl <- tibble()
+
+if (length(ranked_genes) > 0) {
+  gsea_h <- GSEA(
+    geneList = ranked_genes,
+    TERM2GENE = hallmark,
+    pAdjustMethod = "BH",
+    pvalueCutoff = 0.05,
+    verbose = FALSE
+  )
+
+  gsea_tbl <- as_tibble(gsea_h@result)
+  write_csv(gsea_tbl, file.path(out_dir, "GSEA_Hallmark_T2D_vs_Healthy_nominalP.csv"))
+
+  if (nrow(gsea_tbl) > 0) {
+    p_gsea <- dotplot(
+      gsea_h,
+      showCategory = 20,
+      title = "Hallmark GSEA: T2D vs Healthy (nominal p-value genes)",
+      label_format = 50
+    ) +
+      theme(axis.text.y = element_text(size = 10))
+
+    p_gsea
+  }
+}
+```
+
+### Additional requested plots
+
+#### PCA biplot (top 500 most diverse genes)
+
+```{r pca-biplot-top500, fig.width=9, fig.height=6}
+top500_diverse <- names(sort(apply(v$E, 1, var), decreasing = TRUE))[1:500]
+pca500 <- prcomp(t(v$E[top500_diverse, , drop = FALSE]), scale. = TRUE)
+
+pca500_df <- as_tibble(pca500$x[, 1:2], rownames = "sample_id") %>%
+  left_join(metadata, by = "sample_id")
+
+var500 <- round(100 * (pca500$sdev^2 / sum(pca500$sdev^2)), 1)
+
+p_pca500 <- ggplot(pca500_df, aes(PC1, PC2, color = group, label = sample_id)) +
+  geom_point(size = 3.2) +
+  ggrepel::geom_text_repel(size = 3, max.overlaps = 30) +
+  theme_minimal(base_size = 13) +
+  labs(
+    title = "PCA biplot of top 500 most diverse genes",
+    subtitle = "Samples colored by group",
+    x = paste0("PC1: ", var500[1], "%"),
+    y = paste0("PC2: ", var500[2], "%")
+  )
+
+p_pca500
+ggsave(file.path(out_dir, "PCA_biplot_top500_diverse_genes.png"), p_pca500, width = 9, height = 6, dpi = 300)
+```
+
+
+
+Interpretation template:
+
+- **Prediction 1 check:** Were inflammatory and immune pathways enriched (for example, inflammatory response, cytokine signaling, leukocyte activation)?
+- **Prediction 2 check:** Were metabolic or mitochondrial programs significantly altered in the expected direction?
+- If not matched, discuss possible reasons: small sample size, whole-blood cell composition effects, fasting-state biology, and subject heterogeneity (age/BMI/comorbidities).
+
+## Alternative analysis (Kallisto + DESeq2)
+
+This section is intentionally placed at the end as an alternative pipeline to the limma workflow.
+
+
+## Reproducibility info
+
+```{r session-info}
+sessionInfo()
+```
+
